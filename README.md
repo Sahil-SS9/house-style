@@ -31,9 +31,10 @@ reads the same `AGENTS.md`.
 Hermes Agent 1.1.0 or newer: the plugin is declared with the Hermes Python plugin SDK
 and redacts through its strict redactor (`services.redaction`).
 
-Docker and SSH backends: Hermes does not yet let a plugin call a tool from a post-tool
-hook, so files the host cannot see are not recorded there. `/house-style status` shows
-the refusal. Local backends are unaffected.
+Docker backends: the plugin runs on the host and, in Hermes 1.1.0, found no supported way to
+read a container's file from its post-edit hook, so the contents of edits made there are not
+saved (SSH is expected to behave the same; it was not tested). It saves a short note instead,
+so `/house-style status` can say what was not recorded. Local backends are unaffected.
 
 There is no fallback to Hermes internals: the plugin uses only the SDK, and would rather
 do nothing than reach inside the host. If the host redactor
@@ -95,10 +96,9 @@ There are no settings to configure.
   judge) and are listed as skipped in debug logs.
 
 The file is read back after the write, so the stored hash and context describe what is
-actually there. On a Docker or SSH backend the host cannot see the file, and Hermes does
-not yet let a plugin call a tool from a post-tool hook, so nothing is recorded there. The
-edit is noted as "could not read on backend …" with the host's answer in `status`, never a
-silent gap.
+actually there. When it cannot be read back (a Docker backend, see above), no contents are
+saved: a note keeps the file path, task id, time and the read tool's own error message,
+redacted, and `status` says how many edits were not recorded.
 
 Skipped, with the reason in debug logs: files outside a git repository, binary files,
 files over 256 KB, secret-like names (`.env`, `*.pem`, `id_rsa*`, `credentials*` and
@@ -129,7 +129,8 @@ Under Hermes' plugin-data directory, one file per repository:
   the block of lines the agent introduced, up to three lines of context either side, and
   for a patch the text it replaced.
 - `signals/<key>.repo.json`: the repository path, the `off` flag, the rules generated
-  last time, and any files a backend would not let us read back.
+  last time, and a note for each edit it could not read back (file path, task id, time and
+  error message; the last 20, removed by `/house-style reset confirm`).
 - `pending/<key>.json`: a staged learn proposal until you confirm or ignore it.
 
 Each repository keeps at most 400 rows and 512 KB, oldest dropped first. At most 50
@@ -140,8 +141,9 @@ repositories are tracked; files untouched for 90 days are removed on the next pa
 - **Hooks used:** `post_tool_call` (for `write_file` and `patch` only) and
   `on_session_start`.
 - **What it reads:** those tools' arguments, and the files they just wrote, from the
-  host's filesystem. Files only a Docker or SSH backend holds are not read.
-- **What it stores:** redacted before/after pairs in Hermes' plugin-data directory.
+  host's filesystem. Files only a Docker backend holds are not read.
+- **What it stores:** redacted before/after pairs, and the notes above for edits it could
+  not read back, in Hermes' plugin-data directory.
 - **What it writes:** one marked section of the project's context file
   (`.hermes.md`, `AGENTS.md`, `CLAUDE.md` or `.cursorrules`, else a new `AGENTS.md`), and
   only after `/house-style learn confirm`.

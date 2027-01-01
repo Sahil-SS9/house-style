@@ -28,13 +28,11 @@ accept this block?") is local.
 
 ## Remote backends
 
-A file the host cannot see is read through `ctx.dispatch_tool("read_file", …,
-task_id=<the hook's task id>)`: the registry hands `task_id` to the read handler, which
-resolves relative paths against that task's working directory and reads through its
-environment. The repository root for such an edit is that task's directory too (asked
-for once per task via the terminal tool), so capture and the commands agree. The same
-task-scoped read is used when comparing the file later, so a Docker edit is judged
-rather than reported as reverted because the host has no such file.
+A file the host cannot see would be read through the `read_file` tool, as the hook's task.
+Hermes 1.1.0 refuses a plugin tool call from a post-tool hook, so on a Docker backend capture
+saves no contents, only a note for `status` (file path, task id, time, error message). The
+same read is tried when a recorded file is compared later; where it is refused too, the host's
+copy is all there is to compare.
 
 ## Landing check
 

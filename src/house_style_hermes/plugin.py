@@ -148,7 +148,7 @@ def _read_remote(raw_path: str, task_id: str, abs_path: str = "") -> str | None:
 
     A Docker or SSH session's files are only reachable this way. Hermes lets a plugin
     call a tool only while one of its calls is running with tool access; where it
-    refuses, the refusal is kept for status and nothing is recorded.
+    refuses, no contents are saved: a note with the error message is kept for status.
     """
     global _last_read_error
     tid = task_id or "default"
