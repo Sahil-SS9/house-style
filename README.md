@@ -95,17 +95,10 @@ There are no settings to configure.
   judge) and are listed as skipped in debug logs.
 
 The file is read back after the write, so the stored hash and context describe what is
-actually there. On a remote backend (Docker, SSH, Modal) the host cannot see the file,
-so it is read through the `read_file` tool instead, and `status` shows how many signals
-came from each route. A backend that cannot be read at all is named in `status` with the
-session it belongs to — never a silent gap.
-
-The read runs in the task that made the edit (`ctx.dispatch_tool(..., task_id=...)`
-reaches the handler's task-aware read), and the repository root for such an edit comes
-from that task's own working directory, asked for once per task. When a backend still
-cannot be read — a task whose environment is gone, or one that refuses the read — the
-edit is recorded as "could not read on backend …" with the host's own answer in
-`status`, never a silent gap.
+actually there. On a Docker or SSH backend the host cannot see the file, and Hermes does
+not yet let a plugin call a tool from a post-tool hook, so nothing is recorded there. The
+edit is noted as "could not read on backend …" with the host's answer in `status`, never a
+silent gap.
 
 Skipped, with the reason in debug logs: files outside a git repository, binary files,
 files over 256 KB, secret-like names (`.env`, `*.pem`, `id_rsa*`, `credentials*` and
@@ -146,16 +139,14 @@ repositories are tracked; files untouched for 90 days are removed on the next pa
 
 - **Hooks used:** `post_tool_call` (for `write_file` and `patch` only) and
   `on_session_start`.
-- **What it reads:** those tools' arguments, and the files they just wrote — from the
-  host's filesystem, or through the `read_file` tool when the file lives on a remote
-  backend.
+- **What it reads:** those tools' arguments, and the files they just wrote, from the
+  host's filesystem. Files only a Docker or SSH backend holds are not read.
 - **What it stores:** redacted before/after pairs in Hermes' plugin-data directory.
 - **What it writes:** one marked section of the project's context file
   (`.hermes.md`, `AGENTS.md`, `CLAUDE.md` or `.cursorrules`, else a new `AGENTS.md`), and
   only after `/house-style learn confirm`.
 - **Model calls:** one per `/house-style learn`.
-- **Commands it runs:** none on the host. On a remote backend it asks that task's terminal
-  tool for `pwd` once per task, to learn the directory the file tools used.
+- **Commands it runs:** none.
 - **Network:** none beyond that model call. No telemetry.
 
 ## Where it came from
@@ -200,10 +191,10 @@ uv venv && uv pip install -e ".[dev]"
 HERMES_HOST_SRC=/path/to/hermes-agent ./scripts/check.sh   # tests, lint, format, catalog entry
 ```
 
-The core tests use real temporary git repositories. The plugin tests drive the adapter
-against a fake host that implements `ctx` (redaction, session cwd, tool dispatch, model)
-and the plugin-data directory, so they run without a Hermes checkout; the live run in
-the release checklist is what proves it inside a real Hermes.
+The core tests use real temporary git repositories. The plugin tests drive the declared
+hooks and command with fake SDK services (redaction, tool calls, model, data folder), so
+they need only `hermes_sdk`; the live run in the release checklist is what proves it
+inside a real Hermes.
 
 ## Licence
 
