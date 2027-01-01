@@ -159,17 +159,33 @@ def _read_remote(raw_path: str, task_id: str, abs_path: str = "") -> str | None:
         try:
             raw = _services().tools.call("read_file", {"path": candidate, "limit": TOOL_READ_LINES})
         except Exception as exc:
-            attempts.append(f"{candidate}: read raised {type(exc).__name__}: {exc}")
+            attempts.append(f"{candidate}: read raised {type(exc).__name__}")
             continue
         text = _strip_line_numbers(raw)
         if text is not None:
             _last_read_error = ""
             return text
-        preview = " ".join(str(raw).split())[:160]
-        attempts.append(f"{candidate}: {preview}")
+        attempts.append(f"{candidate}: {_why_unread(raw)}")
     _last_read_error = " | ".join(attempts) or "no path to try"
     logger.info("house-style: remote read failed (task=%s): %s", tid, _last_read_error[:400])
     return None
+
+
+def _why_unread(raw: Any) -> str:
+    """Why a read gave no file text. This is saved to disk, so it is the tool's own error message,
+    redacted, and never anything else the tool answered: that may hold the file's contents."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    error = raw.get("error") if isinstance(raw, dict) else None
+    if not isinstance(error, str) or not error.strip():
+        return "the read returned no file text"
+    try:
+        return _redact(" ".join(error.split()))[:160]
+    except Exception:
+        return "the read failed and its message could not be redacted"
 
 
 def _unwrap(raw: Any, keys: tuple[str, ...]) -> str | None:

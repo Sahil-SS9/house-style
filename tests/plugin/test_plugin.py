@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -212,7 +213,7 @@ def test_an_unreadable_backend_is_named_in_status(host: FakeHost):
     )
     status = run(host, "status")
     assert "could not read on backend docker-9" in status, status
-    assert "last read error: /workspace/pkg/nope.py: {'error': 'no such file" in status, status
+    assert "last read error: /workspace/pkg/nope.py: no such file" in status, status
 
 
 def test_redaction_goes_through_the_host(host_factory):
@@ -242,6 +243,51 @@ def test_a_refused_tool_call_records_nothing_and_says_why(host_factory):
     status = run(host, "status")
     assert "signals: 0" in status, status
     assert "is not available to this call" in status, status
+
+
+# -- what an unreadable backend leaves on disk --------------------------------
+def refuse_reads(host: FakeHost, answer: object) -> None:
+    host.ctx.call_tool = lambda _name, _args: answer  # type: ignore[method-assign]
+    host.ctx.hooks["post_tool_call"](
+        tool_name="write_file",
+        args={"path": "/workspace/pkg/far.py", "content": "token = 'zq91'\n"},
+        status="ok",
+        task_id="docker-2",
+        session_id="s1",
+    )
+
+
+def saved_text(host: FakeHost) -> dict[str, str]:
+    files = (path for path in sorted(host.data_dir.rglob("*")) if path.is_file())
+    return {path.name: path.read_text(encoding="utf-8") for path in files}
+
+
+def test_an_unreadable_file_saves_a_short_note_and_no_contents(host_factory):
+    host = host_factory()
+    make_repo(host)
+    refuse_reads(host, {"error": "Tool 'read_file' is not available to this call"})
+    saved = {name: text for name, text in saved_text(host).items() if not name.endswith(".lock")}
+    assert [name.endswith(".repo.json") for name in saved] == [True], sorted(saved)
+    (note,) = json.loads(next(iter(saved.values())))["unreadable"]
+    assert sorted(note) == ["path", "task", "ts", "why"]
+    assert "zq91" not in "".join(saved_text(host).values())
+
+
+def test_the_note_never_holds_what_the_read_tool_answered(host_factory):
+    """An answer that is not a line listing may still carry the file's text."""
+    host = host_factory()
+    make_repo(host)
+    refuse_reads(host, {"content": "token = 'zq91'\nnot a numbered listing\n"})
+    assert "zq91" not in "".join(saved_text(host).values())
+    assert "the read returned no file text" in run(host, "status")
+
+
+def test_the_note_keeps_only_a_redacted_error_message(host_factory):
+    host = host_factory(redactor=lambda text: text.replace("HOSTSECRET", "[redacted]"))
+    make_repo(host)
+    refuse_reads(host, {"error": "backend refused HOSTSECRET", "content": "token = 'zq91'"})
+    kept = "".join(saved_text(host).values())
+    assert "HOSTSECRET" not in kept and "zq91" not in kept and "backend refused [redacted]" in kept
 
 
 # -- session context ---------------------------------------------------------
