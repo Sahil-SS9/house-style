@@ -435,6 +435,26 @@ class Engine:
             lines.append("  capture: on (redaction: the host's own redactor)")
         else:
             lines.append(f"  capture: OFF — {capture_note or 'this Hermes build has no host redactor'}")
+        # Files a backend would not let us read are reported for this project and for
+        # every other one we track: a Docker or SSH session can be filed under the
+        # directory it was launched from, and a silent drop there would be a gap.
+        unreadable: list[tuple[str, str, str]] = []
+        unreadable_rows: list[dict[str, Any]] = []
+        for row in self.store.unreadable(key):
+            unreadable_rows.append(row)
+            unreadable.append(("", str(row.get("task") or "local"), str(row.get("path") or "?")))
+        for other_key, _ in self.store.tracked_repos():
+            if other_key == key:
+                continue
+            other_root = str(self.store.meta(other_key).get("repo") or other_key)
+            label = Path(other_root).name or other_root
+            for row in self.store.unreadable(other_key):
+                unreadable_rows.append(row)
+                unreadable.append((label, str(row.get("task") or "local"), str(row.get("path") or "?")))
+        if unreadable:
+            lines.append(
+                f"  NOT recorded: {len(unreadable)} edit(s) whose file the plugin could not read back"
+            )
         lines.append(f"  enabled for this project: {'no (/house-style off)' if meta.get('off') else 'yes'}")
         state = "exists" if target.exists else "will be created"
         rel_target = relative_to_root(root, target.path) or target.path.name
@@ -452,22 +472,6 @@ class Engine:
             f"{counts.get('reverted', 0)} reverted"
         )
 
-        # Files a backend would not let us read are reported for this project and for
-        # every other one we track: a Docker or SSH session can be filed under the
-        # directory it was launched from, and a silent drop there would be a gap.
-        unreadable: list[tuple[str, str, str]] = []
-        unreadable_rows: list[dict[str, Any]] = []
-        for row in self.store.unreadable(key):
-            unreadable_rows.append(row)
-            unreadable.append(("", str(row.get("task") or "local"), str(row.get("path") or "?")))
-        for other_key, _ in self.store.tracked_repos():
-            if other_key == key:
-                continue
-            other_root = str(self.store.meta(other_key).get("repo") or other_key)
-            label = Path(other_root).name or other_root
-            for row in self.store.unreadable(other_key):
-                unreadable_rows.append(row)
-                unreadable.append((label, str(row.get("task") or "local"), str(row.get("path") or "?")))
         if unreadable:
             grouped: dict[tuple[str, str], list[str]] = {}
             for label, backend, path in unreadable:

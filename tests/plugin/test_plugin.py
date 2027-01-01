@@ -243,6 +243,7 @@ def test_a_refused_tool_call_records_nothing_and_says_why(host_factory):
     status = run(host, "status")
     assert "signals: 0" in status, status
     assert "is not available to this call" in status, status
+    assert "NOT recorded: 1 edit(s)" in status, status
 
 
 # -- what an unreadable backend leaves on disk --------------------------------
