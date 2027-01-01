@@ -28,17 +28,15 @@ reads the same `AGENTS.md`.
 
 ## Requirements
 
-house-style redacts through the host with `ctx.redact_text()`, a plugin seam that is not
-in mainline Hermes yet (it is open as `feat/plugin-redact-text`, drafted for the share
-plugin too). On a build without it the plugin loads, records nothing, and says so:
+Hermes Agent 1.1.0 or newer: the plugin is declared with the Hermes Python plugin SDK
+and redacts through its strict redactor (`services.redaction`).
 
-```
-/house-style status
-  capture: OFF — this Hermes build has no ctx.redact_text(), so nothing is recorded.
-```
+Docker and SSH backends: Hermes does not yet let a plugin call a tool from a post-tool
+hook, so files the host cannot see are not recorded there. `/house-style status` shows
+the refusal. Local backends are unaffected.
 
-There is no fallback to Hermes internals: the plugin uses only documented `ctx`
-methods, and would rather do nothing than reach inside the host. If the host redactor
+There is no fallback to Hermes internals: the plugin uses only the SDK, and would rather
+do nothing than reach inside the host. If the host redactor
 itself raises, the edit is not stored at all — and an edit whose file cannot be scrubbed
 for comparison is left unjudged rather than reported as kept or reverted.
 
@@ -58,6 +56,9 @@ hermes plugins install Sahil-SS9/house-style --enable
 ```
 
 No Python dependencies, no API keys: it uses the model you already configured.
+
+Tests: `HERMES_SRC=/path/to/hermes-agent ./scripts/check.sh`, with a checkout of v1.1.0 or newer
+(the plugin tests import `hermes_sdk` from it) and the `dev` extra installed.
 
 ## Commands
 

@@ -195,13 +195,9 @@ def test_a_remote_backend_is_read_through_the_tool_surface(host_factory):
     )
     reads = [call for call in host.ctx.tool_calls if call[0] == "read_file"]
     assert reads, "the file must be read through the tool surface"
-    # The read has to run in the task that wrote the file, or it lands in the wrong
-    # environment (a host one) and cannot see a container's filesystem at all.
-    read_kwargs = [kw for name, kw in host.ctx.dispatch_kwargs if name == "read_file"]
-    assert read_kwargs and read_kwargs[0].get("task_id") == "docker-3", read_kwargs
     # The signal is keyed by the backend task's own directory, which is what a command
     # in that session reports too.
-    signals = host.plugin.engine().scan(Path("/workspace")).signals
+    signals = host.scan(Path("/workspace"))
     assert [signal.path for signal in signals] == ["pkg/far.py"]
     assert signals[0].read_via == "tool-surface"
 
@@ -216,29 +212,36 @@ def test_an_unreadable_backend_is_named_in_status(host: FakeHost):
     )
     status = run(host, "status")
     assert "could not read on backend docker-9" in status, status
-    assert "last read error: /workspace/pkg/nope.py: Error: no such file" in status, status
+    assert "last read error: /workspace/pkg/nope.py: {'error': 'no such file" in status, status
 
 
 def test_redaction_goes_through_the_host(host_factory):
     host = host_factory(redactor=lambda text: text.replace("HOSTSECRET", "[redacted]"))
     make_repo(host)
     write_file(host, "pkg/settings.py", "token = HOSTSECRET\nvalue = 1\n")
-    assert host.ctx.redact_calls, "ctx.redact_text must be called"
+    assert host.ctx.redact_calls, "the SDK redactor must be called"
     stored = (host.data_dir / "signals").glob("*.jsonl")
     rows = "".join(path.read_text(encoding="utf-8") for path in stored)
     assert "HOSTSECRET" not in rows
 
 
-def test_capture_is_refused_on_a_host_without_redact_text(host_factory):
-    host = host_factory(expose_redact=False)
+def test_a_refused_tool_call_records_nothing_and_says_why(host_factory):
+    """Hermes refuses tool calls from a post-tool hook today, which is what a remote backend hits."""
+    host = host_factory()
     make_repo(host)
-    write_file(host, "pkg/module.py", "value = 1\n")
+    refusal = {"error": "Tool 'read_file' is not available to this call"}
+    host.ctx.call_tool = lambda _name, _args: refusal  # type: ignore[method-assign]
+    host.ctx.hooks["post_tool_call"](
+        tool_name="write_file",
+        args={"path": "/workspace/pkg/far.py", "content": "value = 1\n"},
+        status="ok",
+        task_id="docker-2",
+        session_id="s1",
+        turn_id="t1",
+    )
     status = run(host, "status")
-    assert "signals: 0" in status
-    assert "capture: OFF" in status
-    assert "ctx.redact_text()" in status
-    assert "nothing was learned" in run(host, "learn")
-    assert "nothing was scanned" in run(host, "scan")
+    assert "signals: 0" in status, status
+    assert "is not available to this call" in status, status
 
 
 # -- session context ---------------------------------------------------------
@@ -377,7 +380,7 @@ def test_capture_uses_the_directory_the_session_reported(host: FakeHost):
     host.ctx.hooks["on_session_start"](session_id="s1")
     host.ctx.set_cwd(Path("/a/directory/only/the/hook/sees"))
     write_file(host, "pkg/module.py", "value = 1\n")
-    signals = host.plugin.engine().scan(host.repo).signals
+    signals = host.scan(host.repo)
     assert [signal.path for signal in signals] == ["pkg/module.py"]
 
 
@@ -408,23 +411,8 @@ def test_a_signal_is_not_mislabelled_when_redaction_fails_later(host: FakeHost):
     assert "0 kept" in status, "an unreadable file must not be reported as kept or reverted"
 
 
-def test_the_host_redactor_is_called_with_the_documented_signature(host_factory):
-    calls: list[tuple[str, bool]] = []
-
-    def redact(text: str, *, force: bool = False) -> str:
-        calls.append((text, force))
-        return text
-
-    host = host_factory()
-    make_repo(host)
-    host.ctx.redact_text = redact  # type: ignore[method-assign]
-    write_file(host, "pkg/module.py", "value = 1\n")
-    assert calls, "ctx.redact_text must be used"
-    assert all(force is False for _, force in calls), "storage honours security.redact_secrets"
-
-
 def test_the_task_cwd_probe_reads_a_normalised_terminal_result(host_factory):
-    """registry.dispatch normalises results; a JSON envelope must still yield the path."""
+    """A result that is still JSON text must still yield the path."""
     host = host_factory(
         remote={"/workspace/pkg/x.py": "value = 1\n"},
         task_cwd='{"output": "/workspace\\n", "exit_code": 0, "stdout": "/workspace\\n"}',
@@ -436,30 +424,30 @@ def test_the_task_cwd_probe_reads_a_normalised_terminal_result(host_factory):
         status="ok",
         task_id="docker-5",
     )
-    signals = host.plugin.engine().scan(Path("/workspace")).signals
+    signals = host.scan(Path("/workspace"))
     assert [signal.path for signal in signals] == ["pkg/x.py"]
     assert signals[0].read_via == "tool-surface"
 
 
 def test_a_read_result_arrives_as_a_json_envelope(host_factory):
-    """registry.dispatch normalises results; the listing is under 'content'."""
+    """A result that is still JSON text: the listing is under 'content'."""
     host = host_factory(task_cwd="/workspace")
     make_repo(host)
 
-    def dispatch(tool_name, args, **kwargs):
+    def call_tool(tool_name, args):
         host.ctx.tool_calls.append((tool_name, args))
         if tool_name == "terminal":
             return "/workspace"
         return '{"content": "1|value = 7", "total_lines": 1, "file_size": 10, "truncated": false}'
 
-    host.ctx.dispatch_tool = dispatch  # type: ignore[method-assign]
+    host.ctx.call_tool = call_tool  # type: ignore[method-assign]
     host.ctx.hooks["post_tool_call"](
         tool_name="write_file",
         args={"path": "pkg/y.py", "content": "value = 7\n"},
         status="ok",
         task_id="docker-8",
     )
-    signals = host.plugin.engine().scan(Path("/workspace")).signals
+    signals = host.scan(Path("/workspace"))
     assert [signal.path for signal in signals] == ["pkg/y.py"]
     assert signals[0].read_via == "tool-surface"
     assert signals[0].hunk == ["value = 7"]

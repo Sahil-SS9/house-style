@@ -1,7 +1,1 @@
-"""Hermes adapter package for house-style."""
-
-from __future__ import annotations
-
-from .plugin import register
-
-__all__ = ["register"]
+"""Hermes adapter package for house-style; ``plugin.py`` holds its SDK declarations."""

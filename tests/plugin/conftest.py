@@ -1,38 +1,28 @@
 """A fake Hermes host for the adapter.
 
-Everything the adapter needs from Hermes now comes through ``ctx`` (``redact_text``,
-``session_cwd``, ``dispatch_tool`` and ``llm``) plus the host's plugin-data directory,
-so this harness is small on purpose: if an adapter change needs a host module here, it
-has reached into Hermes internals and should not have.
+Everything the adapter needs from Hermes comes from the SDK call being served
+(``services.redaction``, ``services.tools``, ``services.llm``, ``services.data_dir`` and
+``session.cwd``), so this harness is small on purpose: if an adapter change needs a host
+module here, it has reached into Hermes internals and should not have.
+
+Set ``HERMES_SRC`` to a hermes-agent checkout (v1.1.0 or newer) for ``hermes_sdk``.
 """
 
 from __future__ import annotations
 
 import importlib
+import os
 import sys
-import types
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-
-@dataclass
-class FakeUsage:
-    input_tokens: int = 10
-    output_tokens: int = 10
-    total_tokens: int = 20
-    cost_usd: float | None = 0.002
-
-
-@dataclass
-class FakeLlmResult:
-    text: str
-    provider: str = "fake"
-    model: str = "fake-model"
-    usage: FakeUsage = field(default_factory=FakeUsage)
+if os.environ.get("HERMES_SRC"):
+    sys.path.insert(0, os.environ["HERMES_SRC"])
 
 
 class FakeLlm:
@@ -40,16 +30,17 @@ class FakeLlm:
         self.reply = reply
         self.calls: list[dict[str, Any]] = []
 
-    def complete(self, messages, **kwargs) -> FakeLlmResult:
+    def complete(self, messages, **kwargs) -> str:
         self.calls.append({"messages": messages, **kwargs})
-        return FakeLlmResult(self.reply)
+        return self.reply
 
 
 class FakeCtx:
-    """The documented plugin surface, as far as house-style uses it."""
+    """The SDK services and session, as far as house-style uses them."""
 
     def __init__(
         self,
+        home: Path,
         *,
         reply: str = "",
         cwd: Path | None = None,
@@ -66,20 +57,17 @@ class FakeCtx:
         self.task_cwd = task_cwd
         self.redact_calls: list[str] = []
         self.tool_calls: list[tuple[str, dict]] = []
-        self.dispatch_kwargs: list[tuple[str, dict]] = []
+        self.data_dir = home / "plugin-data" / "house-style"
+        self.services = SimpleNamespace(
+            data_dir=self.data_dir,
+            redaction=SimpleNamespace(redact=self.redact_text),
+            tools=SimpleNamespace(call=lambda name, args: self.call_tool(name, args)),
+            llm=self.llm,
+        )
 
-    # -- hooks, commands, model -----------------------------------------
-    def register_hook(self, name, callback, **_kwargs):
-        self.hooks[name] = callback
-        return None
-
-    def register_command(self, name, handler, description="", args_hint="", **_kwargs):
-        self.commands[name] = {"handler": handler, "description": description, "args_hint": args_hint}
-        return None
-
-    # -- session ---------------------------------------------------------
-    def session_cwd(self) -> str:
-        return self._cwd
+    @property
+    def session(self) -> SimpleNamespace:
+        return SimpleNamespace(cwd=self._cwd)
 
     def set_cwd(self, path: Path) -> None:
         self._cwd = str(path)
@@ -91,18 +79,40 @@ class FakeCtx:
             return self.redactor(text)
         return text
 
-    # -- tool dispatch ---------------------------------------------------
-    def dispatch_tool(self, tool_name: str, args: dict, **kwargs) -> str:
+    # -- tool calls ------------------------------------------------------
+    def call_tool(self, tool_name: str, args: dict) -> object:
+        """Tool results as the SDK hands them back: decoded JSON."""
         self.tool_calls.append((tool_name, args))
-        self.dispatch_kwargs.append((tool_name, kwargs))
         if tool_name == "terminal":
-            return self.task_cwd
+            # A result Hermes could not decode arrives as its original text.
+            return (
+                self.task_cwd if self.task_cwd.startswith("{") else {"output": self.task_cwd, "exit_code": 0}
+            )
         if tool_name != "read_file":
-            return ""
+            return {"error": f"Tool {tool_name!r} is not available to this call"}
         text = self.remote.get(str(args.get("path")))
         if text is None:
-            return f"Error: no such file: {args.get('path')}"
-        return "\n".join(f"{index}|{line}" for index, line in enumerate(text.splitlines(), start=1))
+            return {"error": f"no such file: {args.get('path')}"}
+        numbered = enumerate(text.splitlines(), start=1)
+        return {"content": "\n".join(f"{index}|{line}" for index, line in numbered)}
+
+    # -- the declared surfaces, called the way Hermes calls them ---------
+    def bind(self, module: Any) -> None:
+        def post_tool_call(**fields: Any) -> None:
+            event = {"task_id": None, "session_id": None, "turn_id": None, "status": None, **fields}
+            module._tool_finished(self, SimpleNamespace(**event))
+
+        def on_session_start(session_id: str = "", **_: Any) -> None:
+            module._session_started(self, SimpleNamespace(session_id=session_id))
+
+        def command(raw_args: str = "", **kwargs: Any) -> str:
+            call = SimpleNamespace(
+                services=self.services, session=self.session, session_id=str(kwargs.get("session_id") or "")
+            )
+            return module._house_style(call, raw_args)
+
+        self.hooks = {"post_tool_call": post_tool_call, "on_session_start": on_session_start}
+        self.commands = {"house-style": {"handler": command}}
 
 
 @dataclass
@@ -116,13 +126,10 @@ class FakeHost:
     def data_dir(self) -> Path:
         return self.home / "plugin-data" / "house-style"
 
-
-def _module(name: str, **attrs: Any) -> types.ModuleType:
-    mod = types.ModuleType(name)
-    for key, value in attrs.items():
-        setattr(mod, key, value)
-    mod.__path__ = []
-    return mod
+    def scan(self, root: Path) -> list[Any]:
+        """The signals a scan finds, run as part of a Hermes call."""
+        with self.plugin._serving(self.ctx):
+            return self.plugin.engine().scan(root).signals
 
 
 def build_host(
@@ -132,30 +139,14 @@ def build_host(
     reply: str = "",
     redactor: Callable[[str], str] | None = None,
     remote: dict[str, str] | None = None,
-    expose_redact: bool = True,
     task_cwd: str = "",
 ) -> tuple[FakeHost, FakeCtx]:
     home = tmp_path / "hermes-home"
     repo = tmp_path / "project"
     (repo / "pkg").mkdir(parents=True)
-
-    def plugin_data_dir(name: str) -> Path:
-        path = home / "plugin-data" / name
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    monkeypatch.setitem(sys.modules, "plugins", _module("plugins"))
-    monkeypatch.setitem(
-        sys.modules,
-        "plugins.plugin_storage",
-        _module("plugins.plugin_storage", plugin_data_dir=plugin_data_dir),
-    )
-
-    ctx = FakeCtx(reply=reply, cwd=repo, redactor=redactor, remote=remote, task_cwd=task_cwd)
-    if not expose_redact:
-        ctx.redact_text = None  # type: ignore[assignment]  # an older host
     module = importlib.reload(importlib.import_module("house_style_hermes.plugin"))
-    module.register(ctx)
+    ctx = FakeCtx(home, reply=reply, cwd=repo, redactor=redactor, remote=remote, task_cwd=task_cwd)
+    ctx.bind(module)
     return FakeHost(home=home, repo=repo, ctx=ctx, plugin=module), ctx
 
 

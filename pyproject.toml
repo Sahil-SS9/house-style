@@ -1,6 +1,6 @@
 [project]
 name = "house-style"
-version = "0.3.1"
+version = "0.4.0"
 description = "Learn a project's house style from how you correct an agent's edits"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,6 +16,7 @@ dependencies = []
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",
+  "pydantic>=2,<3",
 ]
 
 [build-system]

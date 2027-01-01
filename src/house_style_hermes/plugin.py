@@ -5,28 +5,32 @@ This module is the only place that knows about Hermes. The behaviour lives in
 repository the user is working in, what a tool wrote, how to read a file the host
 cannot see, who redacts, and who makes the model call.
 
-Everything it uses is a documented ``ctx`` method: ``redact_text``, ``session_cwd``,
-``dispatch_tool``, ``llm``, ``register_hook`` and ``register_command``. No Hermes
-module is imported, and no private seam is used or fallen back to.
+It is declared with the Hermes Python plugin SDK, and everything it uses comes from the
+call being served: redaction, the model, tool calls and the data folder from its services,
+the working directory from its session. No other Hermes module is imported, and no private
+seam is used or fallen back to.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import threading
 import time
+from collections.abc import Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+
+from hermes_sdk import CommandContext, HookContext, Plugin, session, tool
 
 from house_style_core import distill, parse_patch
 from house_style_core.engine import Block, Engine
 from house_style_core.gitio import find_repo_root, relative_to_root
 
 logger = logging.getLogger(__name__)
-
-PLUGIN_NAME = "house-style"
 
 #: File tools whose writes are captured.
 CAPTURE_TOOLS = ("write_file", "patch")
@@ -46,20 +50,18 @@ OK_STATUSES = ("", "ok", "success", "completed")
 #: Line ceiling for a read through the tool surface (the ``read_file`` default).
 TOOL_READ_LINES = 2000
 
-NO_REDACTOR = (
-    "this Hermes build has no ctx.redact_text(), so nothing is recorded. "
-    "house-style needs the core plugin-redaction seam (see the README)."
-)
+plugin = Plugin()
+
+#: The SDK context of the Hermes call being served; None outside one.
+_CALL: ContextVar[Any] = ContextVar("house_style_call", default=None)
 
 _engine: Engine | None = None
-_redact_source: Any = None
 _engine_lock = threading.Lock()
-_ctx: Any = None
 _last_scan: dict[str, float] = {}
 
 #: The working directory each session reported when it started. A ``post_tool_call``
-#: hook runs without the session's own context on some builds, where
-#: ``ctx.session_cwd()`` then answers with something other than the session's directory;
+#: hook can run without the session's own context, where the session then answers
+#: with something other than the session's directory;
 #: remembering what the session itself reported keeps capture keyed the same way the
 #: commands are.
 _session_cwds: dict[str, str] = {}
@@ -72,33 +74,48 @@ _last_read_error: str = ""
 
 
 # ---------------------------------------------------------------------------
-# host seams — public ctx methods only
+# host seams — the SDK call being served
 # ---------------------------------------------------------------------------
+@contextlib.contextmanager
+def _serving(call: Any) -> Iterator[None]:
+    """Use this call's services and session for everything inside."""
+    token = _CALL.set(call)
+    try:
+        yield
+    finally:
+        _CALL.reset(token)
+
+
+def _services() -> Any:
+    call = _CALL.get()
+    if call is None:
+        raise RuntimeError("no Hermes profile is serving this call")
+    return call.services
+
+
 def _plugin_data_dir() -> Path:
-    """The host's own plugin-data directory. No fallback: a refusal is reported."""
-    from plugins.plugin_storage import plugin_data_dir
+    """The serving profile's plugin-data directory. No fallback: a refusal is reported."""
+    path = Path(_services().data_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
-    return plugin_data_dir(PLUGIN_NAME)
+
+def _redact(text: str) -> str:
+    """Hermes's strict redactor. It raises rather than return unscrubbed text, so the
+    engine refuses to store anything it could not scrub."""
+    result = _services().redaction.redact(text)
+    if not isinstance(result, str):
+        raise TypeError(f"redaction returned {type(result).__name__}, not str")
+    return result
 
 
-def _host_redact() -> Any:
-    """The host's redactor, or ``None`` on a build without the seam.
-
-    ``ctx.redact_text`` raises on internal failure rather than returning the text
-    unchanged, and that is the behaviour we want: the exception propagates so the
-    engine refuses to store anything it could not scrub.
-    """
-    method = getattr(_ctx, "redact_text", None)
-    if not callable(method):
-        return None
-
-    def redact(text: str) -> str:
-        result = method(text)
-        if not isinstance(result, str):
-            raise TypeError(f"ctx.redact_text returned {type(result).__name__}, not str")
-        return result
-
-    return redact
+def _reported_cwd() -> str:
+    """The directory the calling session reports, "" when there is none."""
+    try:
+        raw = _CALL.get().session.cwd
+    except Exception:
+        return ""
+    return raw.strip() if isinstance(raw, str) else ""
 
 
 def _session_cwd(session_id: str = "") -> Path:
@@ -111,49 +128,38 @@ def _session_cwd(session_id: str = "") -> Path:
     remembered = _session_cwds.get(session_id or "")
     if remembered:
         return Path(remembered)
-    try:
-        raw = _ctx.session_cwd() if _ctx is not None else ""
-    except Exception:
-        raw = ""
-    if isinstance(raw, str) and raw.strip():
+    raw = _reported_cwd()
+    if raw:
         return Path(raw).expanduser()
     return Path(os.getcwd())
 
 
 def _remember_cwd(session_id: str) -> None:
     """Record the session's own directory while its context is available."""
-    try:
-        raw = _ctx.session_cwd() if _ctx is not None else ""
-    except Exception:
-        return
-    if isinstance(raw, str) and raw.strip() and session_id:
+    raw = _reported_cwd()
+    if raw and session_id:
         if len(_session_cwds) > 500:
             _session_cwds.clear()
-        _session_cwds[session_id] = raw.strip()
+        _session_cwds[session_id] = raw
 
 
 def _read_remote(raw_path: str, task_id: str, abs_path: str = "") -> str | None:
-    """Read a file through the tool surface, in the task that wrote it.
+    """Read a file through the tool surface, as the running call's own task.
 
-    ``task_id`` matters: ``registry.dispatch`` hands it to the read handler, which
-    resolves relative paths against that task's own backend working directory and reads
-    through that backend's environment. Without it the read runs against whatever
-    environment the default task has — a host one, for a Docker or SSH session.
+    A Docker or SSH session's files are only reachable this way. Hermes lets a plugin
+    call a tool only while one of its calls is running with tool access; where it
+    refuses, the refusal is kept for status and nothing is recorded.
     """
     global _last_read_error
-    dispatch = getattr(_ctx, "dispatch_tool", None)
-    if not callable(dispatch):
-        _last_read_error = "this build has no ctx.dispatch_tool"
-        return None
     tid = task_id or "default"
     attempts: list[str] = []
     for candidate in (raw_path, abs_path):
         if not candidate:
             continue
         try:
-            raw = dispatch("read_file", {"path": candidate, "limit": TOOL_READ_LINES}, task_id=tid)
+            raw = _services().tools.call("read_file", {"path": candidate, "limit": TOOL_READ_LINES})
         except Exception as exc:
-            attempts.append(f"{candidate}: dispatch raised {type(exc).__name__}: {exc}")
+            attempts.append(f"{candidate}: read raised {type(exc).__name__}: {exc}")
             continue
         text = _strip_line_numbers(raw)
         if text is not None:
@@ -167,14 +173,17 @@ def _read_remote(raw_path: str, task_id: str, abs_path: str = "") -> str | None:
 
 
 def _unwrap(raw: Any, keys: tuple[str, ...]) -> str | None:
-    """The text inside a tool result, whatever envelope ``registry.dispatch`` gave it: the bare
-    output, a JSON string, or a JSON object carrying it under one of *keys*. None if there is none."""
-    if not isinstance(raw, str):
+    """The text inside a tool result: the bare output, a JSON string, or a (decoded) JSON
+    object carrying it under one of *keys*. None if there is none."""
+    if isinstance(raw, dict):
+        data = raw
+    elif not isinstance(raw, str):
         return None
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return raw
+    else:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return raw
     if isinstance(data, dict):
         return next((data[k] for k in keys if isinstance(data.get(k), str)), None)
     return data if isinstance(data, str) else raw
@@ -206,11 +215,8 @@ def _task_cwd(task_id: str) -> Path | None:
     cached = _task_cwds.get(tid)
     if cached is not None:
         return Path(cached) if cached else None
-    dispatch = getattr(_ctx, "dispatch_tool", None)
-    if not callable(dispatch):
-        return None
     try:
-        raw = dispatch("terminal", {"command": "pwd"}, task_id=tid)
+        raw = _services().tools.call("terminal", {"command": "pwd"})
     except Exception:
         logger.debug("house-style: task cwd probe failed", exc_info=True)
         return None
@@ -246,18 +252,16 @@ def _strip_line_numbers(raw: Any) -> str | None:
 
 
 def _engine_for(base_dir: Path) -> Engine:
-    """One engine per plugin-data directory and redactor (a profile switch rebuilds it)."""
-    global _engine, _redact_source
+    """One engine per plugin-data directory (a profile switch rebuilds it)."""
+    global _engine
     with _engine_lock:
-        source = getattr(_ctx, "redact_text", None) if _ctx is not None else None
-        if _engine is None or _engine.store.base != base_dir or _redact_source is not source:
+        if _engine is None or _engine.store.base != base_dir:
             _engine = Engine(
                 base_dir,
-                redact=_host_redact(),
+                redact=_redact,
                 read_remote=_read_remote,
                 remote_note=lambda: _last_read_error,
             )
-            _redact_source = source
         return _engine
 
 
@@ -355,8 +359,6 @@ def _capture_tool_call(
     if status not in OK_STATUSES:
         return
     eng = engine()
-    if not eng.capture_enabled:
-        return  # /house-style status explains why
     for raw_path, blocks in _blocks_for(tool, args):
         if not blocks:
             continue
@@ -485,27 +487,21 @@ def _learn(root: Path, eng: Engine, confirm: bool, cwd: Path) -> str:
             "Nothing to learn from yet. Edit some code the agent wrote, then run "
             "/house-style scan (or just work on: it checks at each new session)."
         )
-    if getattr(_ctx, "llm", None) is None:
-        return "This Hermes build does not expose a model to plugins, so nothing was learned."
-
-    result = _ctx.llm.complete(
-        messages=messages,
+    reply = _services().llm.complete(
+        messages,
         max_tokens=LEARN_MAX_TOKENS,
         timeout=LEARN_TIMEOUT,
         purpose="house-style learn",
     )
-    learned = distill.parse_response(getattr(result, "text", "") or "")
+    learned = distill.parse_response(reply or "")
     if not learned:
         return "The model returned no usable rules; nothing was staged."
 
     before, after, target = eng.stage(root, learned, cwd)
     diff = distill.diff_preview(before, after)
-    cost = getattr(getattr(result, "usage", None), "cost_usd", None)
-    spent = f" · ${cost:.4f}" if isinstance(cost, (int, float)) else ""
-    model = getattr(result, "model", "") or "the session model"
     return (
         f"Staged {len(learned)} rule(s) from {pair_count} example(s) "
-        f"using {model}{spent}, to go into {_relative_target(root, target)}.\n\n{diff}\n\n"
+        f"using your configured model, to go into {_relative_target(root, target)}.\n\n{diff}\n\n"
         "Run /house-style learn confirm to write it, or ignore this to leave the file alone."
     )
 
@@ -586,7 +582,7 @@ def handle_command(raw_args: str = "", **kwargs: Any) -> str:
         )
 
     actions = {
-        "status": lambda: eng.status(root, cwd=cwd, capture_note=NO_REDACTOR),
+        "status": lambda: eng.status(root, cwd=cwd),
         "scan": scan,
         "learn": lambda: _learn(root, eng, confirm=False, cwd=cwd),
         "learn-confirm": lambda: _learn(root, eng, confirm=True, cwd=cwd),
@@ -598,8 +594,6 @@ def handle_command(raw_args: str = "", **kwargs: Any) -> str:
     }
     if sub not in actions:
         return "Unknown subcommand.\n\n" + _USAGE
-    if sub in ("scan", "learn") and not eng.capture_enabled:
-        return f"house-style: nothing was {'scanned' if sub == 'scan' else 'learned'} — {NO_REDACTOR}"
     try:
         return actions[sub]()
     except Exception as exc:  # never raise into the operator's terminal
@@ -608,20 +602,35 @@ def handle_command(raw_args: str = "", **kwargs: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# registration
+# declarations
 # ---------------------------------------------------------------------------
-def register(ctx: Any) -> None:
-    """Wire house-style into Hermes. Writes nothing."""
-    global _ctx
-    _ctx = ctx
-    ctx.register_hook("post_tool_call", on_post_tool_call)
-    ctx.register_hook("on_session_start", on_session_start)
-    ctx.register_command(
-        "house-style",
-        handle_command,
-        description=(
-            "Learn this project's house style from your corrections and write it into the "
-            "project context file: status, scan, learn, reset, off, on, export"
-        ),
-        args_hint="status|scan|learn|reset|off|on|export",
-    )
+@plugin.on(tool.finished)
+def _tool_finished(ctx: HookContext, event) -> None:
+    if event.tool_name not in CAPTURE_TOOLS:
+        return
+    with _serving(ctx):
+        on_post_tool_call(
+            tool_name=event.tool_name,
+            args=dict(event.args or {}),
+            status=event.status or "",
+            task_id=str(event.task_id or ""),
+            session_id=str(event.session_id or ""),
+            turn_id=str(event.turn_id or ""),
+        )
+
+
+@plugin.on(session.started)
+def _session_started(ctx: HookContext, event) -> None:
+    with _serving(ctx):
+        on_session_start(session_id=str(event.session_id or ""))
+
+
+@plugin.command(
+    "house-style",
+    "Learn this project's house style from your corrections and write it into the "
+    "project context file: status, scan, learn, reset, off, on, export",
+    args_hint="status|scan|learn|reset|off|on|export",
+)
+def _house_style(ctx: CommandContext, raw_args: str) -> str:
+    with _serving(ctx):
+        return handle_command(raw_args, session_id=ctx.session_id)
